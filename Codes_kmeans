@@ -1,0 +1,332 @@
+Monthly NDVI GeoTIFF images from January to December are collected for each year from 2002 to 2022. The 12 monthly images are processed to generate an annual mean NDVI image for each year, resulting in 21 annual GeoTIFF images. These annual images are then averaged to produce a multi-year mean NDVI composite representing the overall vegetation conditions during the study period. Subsequently, K-Means clustering is applied to the multi-year mean NDVI composite using five clusters (K = 5) to identify spatial groups with similar NDVI values. The final outputs include the K-Means classification map, cluster centroids, pixel counts, percentage distribution of each cluster, and relevant statistical information.
+
+Part A. Generate annual mean NDVI images (2002–2022)
+The following Python code assumes, if have 12 monthly GeoTIFFs for each year, following existing naming convention:
+Mean NDVI Jan 20021.tif
+Mean NDVI Feb 20021.tif
+...and so on.
+
+import os
+import numpy as np
+import rasterio
+
+# Input and output folders
+input_folder = "/home/syedmoeedhussain/Downloads/Ahtasham/Data for composite"
+
+annual_folder = os.path.join(input_folder, "Annual_Mean_NDVI")
+os.makedirs(annual_folder, exist_ok=True)
+
+months = [
+    "Jan", "Feb", "March", "April", "May", "June",
+    "July", "Aug", "Sep", "Oct", "Nov", "Dec"
+]
+
+years = range(2002, 2023)
+
+# Set according to source values
+scale_factor = 1.0
+
+for year in years:
+
+    monthly_arrays = []
+    reference_profile = None
+    reference_shape = None
+
+    for month in months:
+
+        filename = f"Mean NDVI {month} {year}1.tif"
+        image_path = os.path.join(
+            input_folder,
+            f"for composite_{year}",
+            filename
+        )
+
+        if not os.path.exists(image_path):
+            print("Missing:", image_path)
+            continue
+
+        with rasterio.open(image_path) as src:
+
+            image = src.read(1).astype("float32")
+
+            if reference_profile is None:
+                reference_profile = src.profile.copy()
+                reference_shape = image.shape
+                reference_transform = src.transform
+                reference_crs = src.crs
+
+            if (image.shape != reference_shape or
+                src.transform != reference_transform or
+                src.crs != reference_crs):
+                raise ValueError(
+                    f"Spatial mismatch in {filename}"
+                )
+
+            if src.nodata is not None:
+                image[image == src.nodata] = np.nan
+
+            image *= scale_factor
+            image[(image < -1) | (image > 1)] = np.nan
+
+            monthly_arrays.append(image)
+
+    if len(monthly_arrays) == 0:
+        print(f"No data available for {year}")
+        continue
+
+    # Require at least 9 valid monthly observations
+    monthly_stack = np.stack(monthly_arrays, axis=0)
+
+    valid_count = np.sum(
+        np.isfinite(monthly_stack), axis=0
+    )
+
+    annual_mean = np.nanmean(monthly_stack, axis=0)
+
+    annual_mean[valid_count < 9] = np.nan
+
+    # Save annual mean GeoTIFF
+    profile = reference_profile.copy()
+
+    profile.update(
+        driver="GTiff",
+        count=1,
+        dtype="float32",
+        nodata=-9999.0,
+        compress="lzw"
+    )
+
+    annual_path = os.path.join(
+        annual_folder,
+        f"Annual_Mean_NDVI_{year}.tif"
+    )
+
+    output_array = np.where(
+        np.isfinite(annual_mean),
+        annual_mean,
+        -9999.0
+    ).astype("float32")
+
+    with rasterio.open(
+        annual_path, "w", **profile
+    ) as dst:
+        dst.write(output_array, 1)
+
+    print(f"Saved annual NDVI: {year}")
+
+print("Annual NDVI processing completed.")
+Note: This code assumes a folder contains a separate for composite_YEAR directory for every year. 
+If files are stored in one common folder, we can change the image_path construction accordingly. It also assumes monthly images are equally weighted; this is a monthly mean, not necessarily a day-weighted annual mean.
+Part B. Create a composite of all annual NDVI images
+Now use the 21 annual mean NDVI images to calculate the long-term mean.
+
+import glob
+import os
+import numpy as np
+import rasterio
+
+annual_files = sorted(
+    glob.glob(os.path.join(
+        annual_folder, "Annual_Mean_NDVI_*.tif"
+    ))
+)
+
+if len(annual_files) != 21:
+    raise ValueError(
+        f"Expected 21 annual images, found {len(annual_files)}"
+    )
+
+annual_arrays = []
+
+with rasterio.open(annual_files[0]) as src:
+    reference_profile = src.profile.copy()
+    reference_shape = (src.height, src.width)
+    reference_transform = src.transform
+    reference_crs = src.crs
+
+for file in annual_files:
+
+    with rasterio.open(file) as src:
+
+        if (src.shape != reference_shape or
+            src.transform != reference_transform or
+            src.crs != reference_crs):
+            raise ValueError(f"Spatial mismatch: {file}")
+
+        arr = src.read(1).astype("float32")
+
+        if src.nodata is not None:
+            arr[arr == src.nodata] = np.nan
+
+        annual_arrays.append(arr)
+
+# Stack 21 annual images
+annual_stack = np.stack(annual_arrays, axis=0)
+
+# Multi-year mean
+multi_year_mean = np.nanmean(annual_stack, axis=0)
+
+# Require at least 18 valid annual observations
+valid_mask = (
+    np.sum(np.isfinite(annual_stack), axis=0) >= 18
+)
+
+multi_year_mean[~valid_mask] = np.nan
+
+# Export composite
+profile = reference_profile.copy()
+profile.update(
+    dtype="float32",
+    count=1,
+    nodata=-9999.0,
+    compress="lzw"
+)
+
+composite_path = os.path.join(
+    annual_folder,
+    "MultiYear_Mean_NDVI_2002_2022.tif"
+)
+
+with rasterio.open(composite_path, "w", **profile) as dst:
+    dst.write(
+        np.where(
+            np.isfinite(multi_year_mean),
+            multi_year_mean,
+            -9999
+        ).astype("float32"),
+        1
+    )
+
+print("Multi-year composite saved:", composite_path)
+Part C. Apply K-Means to the multi-year composite
+This is the step that corresponds to an original single-band K-Means workflow.
+
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import silhouette_score
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap, BoundaryNorm
+
+# One NDVI feature per pixel
+X = multi_year_mean[valid_mask].reshape(-1, 1)
+
+# Standardization
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X)
+
+# K-Means
+kmeans = KMeans(
+    n_clusters=5,
+    init="k-means++",
+    n_init=20,
+    max_iter=300,
+    random_state=42
+)
+
+kmeans.fit(X_scaled)
+
+# Cluster labels
+labels = kmeans.predict(X_scaled) + 1
+
+# Reconstruct cluster map
+cluster_map = np.zeros(
+    multi_year_mean.shape,
+    dtype=np.uint8
+)
+
+cluster_map[valid_mask] = labels
+
+print("K-Means completed.")
+print("K:", 5)
+print("Inertia:", kmeans.inertia_)
+Part D. Export the cluster map and centroids
+
+# Save cluster GeoTIFF
+cluster_profile = reference_profile.copy()
+
+cluster_profile.update(
+    dtype="uint8",
+    count=1,
+    nodata=0,
+    compress="lzw"
+)
+
+cluster_path = os.path.join(
+    annual_folder,
+    "KMeans_Clusters_2002_2022.tif"
+)
+
+with rasterio.open(cluster_path, "w", **cluster_profile) as dst:
+    dst.write(cluster_map, 1)
+
+# Calculate centroids in original NDVI units
+centroids = scaler.inverse_transform(
+    kmeans.cluster_centers_
+).flatten()
+
+# Cluster statistics
+unique, counts = np.unique(labels, return_counts=True)
+
+statistics = pd.DataFrame({
+    "Cluster": unique,
+    "Pixel_Count": counts,
+    "Percentage": counts / len(labels) * 100,
+    "Mean_NDVI": centroids[unique - 1]
+})
+
+statistics.to_csv(
+    os.path.join(annual_folder, "KMeans_Statistics.csv"),
+    index=False
+)
+
+print(statistics)
+print("Cluster map and statistics exported.")
+Part E. Visualize the final K-Means map
+
+colors = [
+    "#253494",
+    "#2c7fb8",
+    "#7fcdbb",
+    "#fdae61",
+    "#a50026"
+]
+
+cmap = ListedColormap(colors)
+
+norm = BoundaryNorm(
+    [0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+    cmap.N
+)
+
+plt.figure(figsize=(10, 8))
+
+plt.imshow(
+    np.ma.masked_equal(cluster_map, 0),
+    cmap=cmap,
+    norm=norm,
+    interpolation="nearest"
+)
+
+plt.colorbar(
+    ticks=[1, 2, 3, 4, 5],
+    label="K-Means Cluster"
+)
+
+plt.title(
+    "K-Means Clustering of Multi-Year Mean NDVI (2002–2022)"
+)
+
+plt.axis("off")
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(annual_folder, "Figure_9b_KMeans.png"),
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.show()
+
+
+
